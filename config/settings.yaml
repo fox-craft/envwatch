@@ -1,0 +1,65 @@
+provider: earth-search          # or planetary-computer (pip install planetary-computer)
+db_url: sqlite:///work/envwatch.db   # server: postgresql+psycopg://envwatch:***@localhost:5432/envwatch
+work_dir: ./work
+
+storage:
+  backend: local                # local | s3
+  local_root: ./data
+  bucket: envwatch
+  prefix: ""
+  endpoint_url: http://localhost:9000   # MinIO; remove for AWS
+  region: us-east-1
+# S3 credentials come from AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY env vars
+
+run:
+  window_days: 7
+  fallback_window_days: [14, 31]
+  max_scene_cloud: 70
+  candidates_per_tile: 3
+  min_aoi_clear_fraction: 0.6
+  gap_fill_extra_items: 2
+  gap_fill_window_days: 31     # primary scene from the last week; holes filled from earlier in the month
+  recency_weight: 0.2
+  selection_resolution: 60
+  resolution: 10
+  block_size: 2048
+  read_threads: 8
+  workers: 2                    # MacBook Air 16 GB: 2-3. 16-core server: 4-6 (network-bound)
+  memory_budget_gb: 6           # workers are capped so estimated peak stays under this
+  isolate_sites: true
+  site_timeout_s: 900
+  cloud_dilate_px: 2
+  valid_scl: [4, 5, 6, 11]      # vegetation, bare, water, snow
+
+baseline:
+  years: [2021, 2022, 2023, 2024, 2025]
+  max_scene_cloud: 40
+  max_dates_per_year: 8
+  block_size: 1024
+
+site_types:
+  forest:
+    indices: [EVI, NDVI, NBR]
+    change_indices: [EVI, NBR]
+  wetland:
+    indices: [NDVI, MNDWI, NDMI]
+    change_indices: [MNDWI, NDVI]
+  waterbody:
+    indices: [MNDWI, NDWI]
+    change_indices: [MNDWI]
+
+change_rules:
+  EVI:   {abs_threshold: 0.10, z_threshold: 2.0, min_std: 0.02, mmu_pixels: 50}
+  NDVI:  {abs_threshold: 0.15, z_threshold: 2.0, min_std: 0.03, mmu_pixels: 50}
+  NBR:   {abs_threshold: 0.15, z_threshold: 2.0, min_std: 0.03, mmu_pixels: 50}
+  MNDWI: {abs_threshold: 0.20, z_threshold: 2.0, min_std: 0.03, mmu_pixels: 30}
+
+# Kenya default: long rains MAM, short rains OND. Override per site in sites.yaml.
+seasons:
+  dry: [1, 2, 6, 7, 8, 9]
+  wet: [3, 4, 5, 10, 11, 12]
+
+stac_api_url: null              # e.g. http://localhost:8081 (stac-fastapi-pgstac, transactions on)
+healthcheck_url: null           # e.g. https://hc-ping.com/<uuid>
+alert_webhook: null             # Slack/Teams incoming webhook
+alert_min_loss_ha: 1.0

@@ -1,0 +1,108 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>envwatch — compare months</title>
+<link href="https://cdn.jsdelivr.net/npm/maplibre-gl@4.7.1/dist/maplibre-gl.css" rel="stylesheet">
+<script src="https://cdn.jsdelivr.net/npm/maplibre-gl@4.7.1/dist/maplibre-gl.js"></script>
+<style>
+  html, body { margin: 0; height: 100%; font: 14px system-ui, sans-serif; }
+  #bar { position: absolute; z-index: 5; top: 10px; left: 10px; background: #fff; padding: 10px 12px;
+         border-radius: 8px; box-shadow: 0 2px 8px rgba(0,0,0,.2); display: grid; gap: 6px; max-width: 320px; }
+  #bar label { display: grid; grid-template-columns: 70px 1fr; align-items: center; gap: 6px; }
+  .map { position: absolute; inset: 0; }
+  #right { clip-path: inset(0 0 0 50%); }
+  #handle { position: absolute; z-index: 4; top: 0; bottom: 0; left: 50%; width: 4px; margin-left: -2px;
+            background: #fff; cursor: ew-resize; box-shadow: 0 0 6px rgba(0,0,0,.5); }
+  #stats { font-size: 12px; color: #333; white-space: pre-line; }
+</style>
+</head>
+<body>
+<div id="bar">
+  <label>Site <select id="site"></select></label>
+  <label>Layer <select id="product">
+    <option value="evi">EVI</option><option value="ndvi">NDVI</option><option value="nbr">NBR</option>
+  </select></label>
+  <label>Asset <select id="asset">
+    <option value="data">Index</option><option value="delta">Change vs baseline</option>
+    <option value="change_class">Change class</option>
+  </select></label>
+  <label>Left <select id="left"></select></label>
+  <label>Right <select id="right_sel"></select></label>
+  <div id="stats"></div>
+</div>
+<div id="left_map" class="map"></div>
+<div id="right" class="map"></div>
+<div id="handle"></div>
+<script>
+// ---- configure ------------------------------------------------------------
+const STAC = "http://localhost:8081";
+const TILER = "http://localhost:8082";
+const STYLE = {
+  data:         "rescale=-0.1,0.9&colormap_name=rdylgn",
+  delta:        "rescale=-0.4,0.4&colormap_name=rdbu",
+  change_class: 'colormap=' + encodeURIComponent(JSON.stringify(
+                  {"1":"#d9d9d9","2":"#d7301f","3":"#1a9850","4":"#ffffff00"}))
+};
+// --------------------------------------------------------------------------
+const base = { version: 8, sources: { osm: { type: "raster", tileSize: 256, attribution: "© OpenStreetMap",
+  tiles: ["https://tile.openstreetmap.org/{z}/{x}/{y}.png"] } }, layers: [{ id: "osm", type: "raster", source: "osm" }] };
+const L = new maplibregl.Map({ container: "left_map", style: base, center: [36.8, 0.0], zoom: 6 });
+const R = new maplibregl.Map({ container: "right", style: base, center: [36.8, 0.0], zoom: 6 });
+let syncing = false;
+for (const [a, b] of [[L, R], [R, L]]) a.on("move", () => { if (syncing) return; syncing = true;
+  b.jumpTo({ center: a.getCenter(), zoom: a.getZoom(), bearing: a.getBearing(), pitch: a.getPitch() }); syncing = false; });
+
+const handle = document.getElementById("handle"), right = document.getElementById("right");
+let drag = false;
+handle.onpointerdown = () => drag = true; window.onpointerup = () => drag = false;
+window.onpointermove = e => { if (!drag) return; const p = e.clientX / innerWidth * 100;
+  handle.style.left = p + "%"; right.style.clipPath = `inset(0 0 0 ${p}%)`; };
+
+const $ = id => document.getElementById(id);
+let items = [];
+async function load() {
+  const col = `envwatch-${$("product").value}-monthly`;
+  const r = await fetch(`${STAC}/collections/${col}/items?limit=1000`);
+  items = (await r.json()).features || [];
+  const sites = [...new Set(items.map(i => i.properties["envwatch:site_id"]))].sort();
+  const cur = $("site").value; $("site").innerHTML = sites.map(s => `<option>${s}</option>`).join("");
+  if (sites.includes(cur)) $("site").value = cur;
+  months();
+}
+function months() {
+  const its = items.filter(i => i.properties["envwatch:site_id"] === $("site").value)
+                   .sort((a, b) => a.properties["envwatch:period"].localeCompare(b.properties["envwatch:period"]));
+  const opts = its.map(i => `<option value="${i.id}">${i.properties["envwatch:period"]}</option>`).join("");
+  $("left").innerHTML = opts; $("right_sel").innerHTML = opts;
+  if (its.length > 1) $("left").selectedIndex = its.length - 2;
+  if (its.length) { $("right_sel").selectedIndex = its.length - 1; L.fitBounds(its[0].bbox, { padding: 40 }); }
+  show();
+}
+function setLayer(map, item) {
+  if (map.getLayer("ew")) map.removeLayer("ew");
+  if (map.getSource("ew")) map.removeSource("ew");
+  if (!item) return;
+  const asset = $("asset").value;
+  if (!item.assets[asset]) return;
+  const url = `${TILER}/collections/${item.collection}/items/${item.id}/tiles/WebMercatorQuad/{z}/{x}/{y}` +
+              `?assets=${asset}&${STYLE[asset]}`;
+  map.addSource("ew", { type: "raster", tiles: [url], tileSize: 256, bounds: item.bbox });
+  map.addLayer({ id: "ew", type: "raster", source: "ew" });
+}
+function show() {
+  const byId = Object.fromEntries(items.map(i => [i.id, i]));
+  const a = byId[$("left").value], b = byId[$("right_sel").value];
+  const go = () => { setLayer(L, a); setLayer(R, b); };
+  L.loaded() && R.loaded() ? go() : L.once("idle", go);
+  const p = b && b.properties, f = k => p && p[k] != null ? (+p[k]).toFixed(3) : "–";
+  $("stats").textContent = p ? `${p["envwatch:period"]}  mean ${f("envwatch:mean")}  baseline ${f("envwatch:baseline_mean")}\n` +
+    `loss ${f("envwatch:loss_ha")} ha · gain ${f("envwatch:gain_ha")} ha · valid ${f("envwatch:valid_pct")}%` : "";
+}
+$("product").onchange = load; $("site").onchange = months;
+$("left").onchange = $("right_sel").onchange = $("asset").onchange = show;
+L.on("load", load);
+</script>
+</body>
+</html>

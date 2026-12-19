@@ -1,0 +1,92 @@
+# Local "eoAPI-style" stack for envwatch OUTPUTS (not for Sentinel-2 search):
+#   MinIO (S3)  +  PostgreSQL/PostGIS with pgSTAC  +  stac-fastapi-pgstac  +  titiler-pgstac  +  STAC Browser
+# Runs comfortably on a 16 GB MacBook (~1.5 GB RAM total).
+#
+# Pin image tags before production use and check env-var names against each
+# image's README for that tag (they have changed between releases). The
+# developmentseed/eoAPI repo ships a maintained compose file you can copy instead.
+#
+#   docker compose -f deploy/docker-compose.yml up -d
+#   MinIO console  http://localhost:9001   (envwatch / envwatch-secret)
+#   STAC API       http://localhost:8081
+#   Tiler          http://localhost:8082/docs
+#   STAC Browser   http://localhost:8080
+services:
+  minio:
+    image: minio/minio:latest
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: envwatch
+      MINIO_ROOT_PASSWORD: envwatch-secret
+    ports: ["9000:9000", "9001:9001"]
+    volumes: [minio:/data]
+
+  minio-init:
+    image: minio/mc:latest
+    depends_on: [minio]
+    entrypoint: >
+      /bin/sh -c "sleep 3; mc alias set local http://minio:9000 envwatch envwatch-secret &&
+      mc mb -p local/envwatch && mc anonymous set download local/envwatch/stac"
+
+  database:
+    image: ghcr.io/stac-utils/pgstac:v0.9.1      # pin to a current release tag; PostGIS + pgSTAC
+    environment:
+      POSTGRES_USER: envwatch
+      POSTGRES_PASSWORD: envwatch
+      POSTGRES_DB: envwatch
+      PGUSER: envwatch
+      PGPASSWORD: envwatch
+      PGDATABASE: envwatch
+    ports: ["5432:5432"]
+    volumes: [pgdata:/var/lib/postgresql/data]
+    command: postgres -N 200
+
+  stac:
+    image: ghcr.io/stac-utils/stac-fastapi-pgstac:latest   # pin
+    depends_on: [database]
+    environment:
+      APP_HOST: 0.0.0.0
+      APP_PORT: 8081
+      # older tags use POSTGRES_*; newer use PG*. Both set here.
+      POSTGRES_USER: envwatch
+      POSTGRES_PASS: envwatch
+      POSTGRES_DBNAME: envwatch
+      POSTGRES_HOST_READER: database
+      POSTGRES_HOST_WRITER: database
+      POSTGRES_PORT: 5432
+      PGUSER: envwatch
+      PGPASSWORD: envwatch
+      PGDATABASE: envwatch
+      PGHOST: database
+      PGPORT: 5432
+      ENABLE_TRANSACTIONS_EXTENSIONS: "TRUE"    # lets envwatch POST items
+    ports: ["8081:8081"]
+
+  tiler:
+    image: ghcr.io/stac-utils/titiler-pgstac:latest        # pin
+    depends_on: [database, minio]
+    environment:
+      PGUSER: envwatch
+      PGPASSWORD: envwatch
+      PGDATABASE: envwatch
+      PGHOST: database
+      PGPORT: 5432
+      # read s3:// hrefs from MinIO
+      AWS_ACCESS_KEY_ID: envwatch
+      AWS_SECRET_ACCESS_KEY: envwatch-secret
+      AWS_S3_ENDPOINT: minio:9000
+      AWS_HTTPS: "NO"
+      AWS_VIRTUAL_HOSTING: "FALSE"
+      GDAL_DISABLE_READDIR_ON_OPEN: EMPTY_DIR
+      CPL_VSIL_CURL_ALLOWED_EXTENSIONS: .tif
+    ports: ["8082:8000"]
+
+  browser:
+    image: ghcr.io/radiantearth/stac-browser:latest
+    environment:
+      SB_catalogUrl: http://localhost:8081
+    ports: ["8080:8080"]
+
+volumes:
+  minio: {}
+  pgdata: {}

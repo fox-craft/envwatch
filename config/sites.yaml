@@ -1,0 +1,15 @@
+# Site + tile registry. Fill `tiles` by hand or with:
+#   envwatch registry --grid s2_grid.parquet --write
+# AOIs are GeoJSON or GeoParquet in any CRS (converted to EPSG:4326 on read).
+sites:
+  - id: kakamega
+    name: Kakamega Forest
+    type: forest
+    aoi: aoi/kakamega.geojson
+    tiles: [36NYF]          # EXAMPLE codes - regenerate with `envwatch registry`
+  - id: mau_east
+    name: Eastern Mau Forest
+    type: forest
+    aoi: aoi/mau_east.geojson
+    tiles: [36MZE, 37MAV]   # EXAMPLE codes - regenerate with `envwatch registry`
+    # seasons: {dry: [1, 2, 12], wet: [3, 4, 5, 6, 7, 8, 9, 10, 11]}   # optional override
