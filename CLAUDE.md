@@ -19,12 +19,13 @@ envwatch baseline --season all                      # once per site; slow, netwo
 envwatch run [--period YYYY-MM] [--site ID ...] [--workers N] [--force] [--inline]
 envwatch status [--run RUN_ID]
 
-docker compose -f deploy/docker-compose.yml up -d   # MinIO, pgSTAC, STAC API, TiTiler
+docker compose -f deploy/docker-compose.yml up -d   # RustFS, pgSTAC, STAC API, TiTiler, browser behind nginx :8081 (run deploy/init-env.sh first)
 ```
 
 No linter, formatter or type checker is configured.
 
 - Run tests and the CLI from the repo root: `--config`, `--sites`, `work_dir` and `local_root` are relative to the CWD. `--config`/`--sites` go *before* the subcommand. AOI paths are relative to the sites file.
+- With `sites_source` set (the Compose stack does), sites come from the GeoParquet register written by `sites-publish` (`envwatch/sites.py`), not `sites.yaml`. Tile codes are checked offline by `envwatch/tiles.py`.
 - `config/sites.yaml` points at `config/aoi/*.geojson`, which are not in the repo, and its tile codes are examples. A real `run` or `baseline` needs both supplied.
 - `envwatch registry --write` re-dumps `sites.yaml` and drops its comments.
 
@@ -48,3 +49,7 @@ Constraints that span modules:
 - **New statistic:** add it in `stats.py` *and* as a column in `db.site_monthly_stats`, or `upsert_stats` silently drops it. Tables are only created, never migrated.
 - **Output paths** are defined in `layout.py`; STAC asset metadata is split between `pipeline.py` and `catalog.py`.
 - **Reflectance scaling** (`providers.reflectance_scale_offset`): baselines and monthly runs must come from the same collection, or the offset difference shows up as false change.
+
+## To do
+
+Planned work (gain and loss layers on the map; de-duplicating alerts across months, compounding loss and gains over time) is described in `README.md` section 11.

@@ -1,0 +1,12 @@
+# Build the images from this checkout instead of pulling them, and read config/ live:
+#   docker compose -f docker-compose.yml -f docker-compose.build.yml up -d --build
+# or put COMPOSE_FILE=docker-compose.yml:docker-compose.build.yml in .env and use plain commands.
+services:
+  rustfs-init:
+    build: { context: .., dockerfile: deploy/rustfs/Dockerfile }
+  nginx:
+    build: { context: .., dockerfile: deploy/nginx/Dockerfile }
+  envwatch:
+    build: ..
+    volumes:
+      - ../config:/app/config

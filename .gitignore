@@ -1,0 +1,8 @@
+.env
+work/
+data/
+__pycache__/
+*.egg-info/
+.venv/
+deploy/.env
+deploy/logs/

@@ -37,8 +37,8 @@
 <div id="handle"></div>
 <script>
 // ---- configure ------------------------------------------------------------
-const STAC = "http://localhost:8081";
-const TILER = "http://localhost:8082";
+const STAC = location.origin + "/stac";      // served by the stack's nginx
+const TILER = location.origin + "/tiler";
 const STYLE = {
   data:         "rescale=-0.1,0.9&colormap_name=rdylgn",
   delta:        "rescale=-0.4,0.4&colormap_name=rdbu",

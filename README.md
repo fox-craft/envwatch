@@ -8,6 +8,39 @@ change polygons, statistics and STAC metadata. It is designed to run on a
 
 ---
 
+## Running the stack
+
+```bash
+cd deploy && ./init-env.sh
+echo 'COMPOSE_FILE=docker-compose.yml:docker-compose.build.yml' >> .env    # build from this checkout
+docker compose up -d --build     # http://localhost:8081/browser/
+docker compose run --rm -v /path/to/boundaries:/in:ro envwatch sites-publish /in/sites.shp --name-field NAME --ref-field FID
+docker compose run --rm envwatch baseline --season all
+docker compose run --rm envwatch run --period 2026-07
+```
+
+Only nginx publishes a port: `/stac/`, `/tiler/`, `/browser/`, `/viewer/`, `/rustfs/console/`, and the S3 API at `/`.
+Each run also writes `alerts/year=/month=/alerts.parquet` (all sites, rebuildable with `alerts-index`), and
+`export` / `import` move finished results to another instance without reprocessing.
+Sites come from a GeoParquet register in object storage (`sites_source`), written by `sites-publish`; it
+carries each site's tile codes, so no STAC search is needed to find them.
+Servers run the images CI builds, without the source: see [docs/prod-deployment.md](docs/prod-deployment.md).
+
+`ENVWATCH_*` environment variables override the addresses in `config/settings.yaml`. Object storage is RustFS
+(sections below that mention MinIO describe the same S3 role). The full runbook, including production and
+scheduling, is `docs/envwatch-runbook.md` in the platform repository.
+
+### Used by the NEMA platform
+
+- **Alert types.** `alert_types` in `config/settings.yaml` holds NEMA's triggers and severities (forest loss,
+  wetland conversion, water body change, built-up expansion, vegetation decline). Patches that pass one get
+  `alert_type` and `severity` columns; the platform loads only those. After changing them, run
+  `docker compose run --rm envwatch recalibrate`: it relabels processed months without reading imagery.
+  Built-up expansion has no detection yet; vegetation decline needs NDVI baselines for forests.
+- **What the platform reads:** the STAC items (their statistics, run id and `envwatch:alerts_rev`) and the patch
+  files they link, with the read-only S3 key.
+- **Timing:** run the month early on the 5th, Uganda time; the platform loads results at 05:00.
+
 ## 1. Why the Dask version choked, and what replaces it
 
 A typical Dask-per-site setup goes wrong in a few known ways:
@@ -213,7 +246,9 @@ goes to Earth Search or Planetary Computer, once per run, and is cached.
 ```
 `launchctl load ~/Library/LaunchAgents/org.envwatch.monthly.plist`
 
-**Server (cron)**: `17 6 5 * * cd /opt/envwatch && .venv/bin/envwatch run >> work/logs/cron.log 2>&1`
+**Server (cron), without Docker**: `17 0 5 * * cd /opt/envwatch && .venv/bin/envwatch run >> work/logs/cron.log 2>&1`
+(server clock on Uganda time; `17 21 4 * *` on a UTC clock). **With the Compose stack** use the lines in the
+platform's `docs/envwatch-runbook.md`, section 5.6.
 
 ## 8. Quickstart
 
@@ -235,9 +270,9 @@ envwatch status
 
 ## 9. Method notes and caveats
 
-- **Season choice.** The default calendar is Kenya-wide (dry JF + JJAS, wet MAM +
-  OND). Rainfall regimes differ (e.g. Mau vs coastal forests), so override per
-  site in `sites.yaml`. Comparing a wet-season month against a dry-season
+- **Season choice.** The default calendar in `config/settings.yaml` is set for
+  Uganda (dry December–February and June–August, the rest wet). Rainfall regimes
+  differ, so override per site in `sites.yaml`. Comparing a wet-season month against a dry-season
   baseline is the biggest source of false change.
 - **Thresholds** in `change_rules` are starting points. Calibrate them per site
   type against a few known events (logging, fire, encroachment) and field checks.
@@ -275,3 +310,41 @@ envwatch status
 | `db.py` | Run tracking and monthly stats tables |
 | `catalog.py` | STAC items for outputs and API registration |
 | `monitoring.py` | JSON logs, step timings, healthcheck, webhooks |
+
+## 11. To do (not built yet)
+
+### Show gains and losses on the map
+
+The monthly run already writes a `change_class` raster (stable, loss, gain, no observation) and a `delta` raster, and
+every loss and gain patch is in the patch files. The platform only draws the **alerts**, which are the patches that
+pass NEMA's thresholds, and the raster layers one site and month at a time.
+
+- Separate **Loss** and **Gain** layers in the map's Monitoring section, for all patches of a month and not only
+  alerts, each with its own colour and legend.
+- Choose the month, the sites and a minimum area, as for alerts. Patches below the alert threshold would be drawn
+  but never listed in the review queue.
+- Likely as vector tiles from the patch files, like the alert tiles, since the sync already reads them. The
+  `change_class` raster is the alternative for a quick view.
+
+### Duplicate alerts across months, compounding loss, gains over time
+
+Each month is compared with the **fixed baseline** (the 2020 reference year), so a clearing that stays bare raises
+an alert again every month, and each one is a new alert, case and review. Gains are compared with the same
+baseline, so regrowth is only visible as "gain against 2020". Needed:
+
+- **Recognise the same place.** Match a patch with an earlier month's patch of the same direction by overlap
+  (intersection over union, or the share of the new patch already covered), per site and index.
+- **Alert on what is new.** Raise an alert for the part of a patch that was not already lost in an earlier month,
+  and keep the carried-over part as a known area, not a new alert.
+- **Compounding loss.** Track a chain of patches as one event with a first-seen month, a cumulative area and a
+  growth per month, so that a clearing that spreads is one escalating alert instead of many separate ones. The
+  severity could follow the cumulative area.
+- **Gains over time.** Track regrowth against the last known loss, not only against 2020: how much of a lost
+  area is recovering, and from when. A loss that has recovered could close its case.
+- **Where it lives.** The chain id and the cumulative figures belong in envwatch's patch files and STAC items,
+  next to `alert_type` and `severity`. The platform's alert list, case and dashboard would then show events and
+  not single months. Reprocessing a month changes later months' chains, so rebuilding them from the stored results
+  (as `recalibrate` does for the alert types) has to be possible.
+- **Open questions.** Does a review decision (qualified or dismissed) apply to the whole chain? Does a patch that
+  grows after its case was resolved reopen it, or make a new case? Should the baseline be updated after a
+  confirmed change, or stay fixed?

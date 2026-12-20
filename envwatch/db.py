@@ -93,6 +93,14 @@ class DB:
                     (t.site_id == row["site_id"]) & (t.period == row["period"]) & (t.index_name == row["index_name"])))
                 c.execute(insert(site_monthly_stats).values(**row))
 
+    def stats_rows(self, site_ids: list[str], periods: list[str] | None = None) -> list[dict]:
+        t = site_monthly_stats.c
+        q = select(site_monthly_stats).where(t.site_id.in_(site_ids))
+        if periods:
+            q = q.where(t.period.in_(periods))
+        with self.engine.connect() as c:
+            return [dict(r._mapping) for r in c.execute(q)]
+
     def done(self, site_id: str, period: str) -> bool:
         with self.engine.connect() as c:
             q = select(site_monthly_stats.c.site_id).where(

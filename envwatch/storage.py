@@ -23,6 +23,13 @@ class Storage:
     def gdal_path(self, key: str) -> str: ...
     def href(self, key: str) -> str: ...
     def put_bytes(self, data: bytes, key: str, content_type: str = "application/json") -> str: ...
+    def get_bytes(self, key: str) -> bytes: ...
+    def list_keys(self, prefix: str) -> list[str]: ...
+
+    def key_of(self, href: str) -> str:
+        """The key behind an href this storage produced."""
+        ...
+
     def gdal_env(self) -> dict[str, str]:
         return {}
 
@@ -49,11 +56,20 @@ class LocalStorage(Storage):
     def exists(self, key):
         return self._p(key).exists()
 
+    def get_bytes(self, key):
+        return self._p(key).read_bytes()
+
+    def list_keys(self, prefix):
+        return sorted(str(p.relative_to(self.root)) for p in self._p(prefix).rglob("*") if p.is_file())
+
     def gdal_path(self, key):
         return str(self._p(key))
 
     def href(self, key):
         return str(self._p(key))
+
+    def key_of(self, href):
+        return Path(href).relative_to(self.root).as_posix()
 
 
 class S3Storage(Storage):
@@ -86,11 +102,26 @@ class S3Storage(Storage):
         except ClientError:
             return False
 
+    def get_bytes(self, key):
+        return self.s3.get_object(Bucket=self.bucket, Key=self._k(key))["Body"].read()
+
+    def list_keys(self, prefix):
+        keys, strip = [], len(self.prefix) + 1 if self.prefix else 0
+        for page in self.s3.get_paginator("list_objects_v2").paginate(Bucket=self.bucket, Prefix=self._k(prefix)):
+            keys += [o["Key"][strip:] for o in page.get("Contents", [])]
+        return sorted(keys)
+
     def gdal_path(self, key):
         return f"/vsis3/{self.bucket}/{self._k(key)}"
 
     def href(self, key):
         return f"s3://{self.bucket}/{self._k(key)}"
+
+    def key_of(self, href):
+        base = self.href("")
+        if not href.startswith(base):
+            raise ValueError(f"{href} is not in {base}")
+        return href[len(base):]
 
     def gdal_env(self):
         env = {"AWS_REGION": self.cfg.region}

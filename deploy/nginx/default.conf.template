@@ -1,0 +1,84 @@
+# The only published port of the envwatch stack.
+#   /stac/            STAC API (read only from outside)      /tiler/  titiler-pgstac
+#   /browser/         STAC Browser                           /viewer/ month-swipe viewer
+#   /rustfs/console/  RustFS console                         /        S3 API (path style: /<bucket>/<key>)
+# The S3 API must be at the root: request signatures cover the path, and the console calls it there.
+# Bucket names must therefore not be stac, tiler, browser, viewer, rustfs or healthz.
+map $http_x_forwarded_proto $forwarded_proto {
+    default $http_x_forwarded_proto;
+    ''      $scheme;
+}
+
+# The port the client used (from Host), so links built by the services keep it
+map $http_host $host_port {
+    ~:(?<p>\d+)$ $p;
+    default $server_port;
+}
+
+server {
+    listen 80;
+    server_name _;
+    resolver 127.0.0.11 valid=10s ipv6=off;
+    client_max_body_size 0;
+    absolute_redirect off;
+
+    proxy_http_version 1.1;
+    proxy_set_header Host $http_host;          # part of the S3 signature; STAC builds its links from it
+    proxy_set_header X-Real-IP $remote_addr;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto $forwarded_proto;
+    proxy_set_header X-Forwarded-Host $host;      # without the port: STAC appends X-Forwarded-Port
+    proxy_set_header X-Forwarded-Port $host_port;
+
+    location = /healthz { access_log off; return 200 "ok\n"; }
+
+    location = /stac { return 301 /stac/; }
+    # Search is the one read that uses POST; every other write stays on the internal network (the pipeline)
+    location = /stac/search {
+        limit_except GET POST OPTIONS { deny all; }
+        set $stac http://stac:8080;
+        rewrite ^/stac/(.*)$ /$1 break;
+        proxy_pass $stac;
+    }
+    location /stac/ {
+        limit_except GET OPTIONS { deny all; }
+        set $stac http://stac:8080;
+        rewrite ^/stac/(.*)$ /$1 break;
+        proxy_pass $stac;
+    }
+
+    location = /tiler { return 301 /tiler/; }
+    location /tiler/ {
+        limit_except GET { deny all; }
+        set $tiler http://tiler:8080;
+        rewrite ^/tiler/(.*)$ /$1 break;
+        proxy_pass $tiler;
+        proxy_read_timeout 90s;
+    }
+
+    location = /browser { return 301 /browser/; }
+    location /browser/ {           # not stripped: SB_pathPrefix makes the browser serve under /browser/
+        set $browser http://browser:8080;
+        proxy_pass $browser;
+    }
+
+    location = /viewer { return 301 /viewer/; }
+    location /viewer/ {
+        alias /usr/share/nginx/viewer/;
+        index index.html;
+    }
+
+    location /rustfs/ {
+        set $console http://rustfs:9001;
+        proxy_pass $console;
+        proxy_read_timeout 300s;
+    }
+
+    location / {
+        set $s3 http://rustfs:9000;
+        proxy_pass $s3;
+        proxy_request_buffering off;
+        proxy_buffering off;
+        proxy_read_timeout 300s;
+    }
+}

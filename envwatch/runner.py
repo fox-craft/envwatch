@@ -22,6 +22,7 @@ from dataclasses import asdict
 from datetime import date, timedelta
 from pathlib import Path
 
+from . import alerts_dataset
 from .catalog import register
 from .config import Settings, Site
 from .db import DB
@@ -160,6 +161,11 @@ def run_month(settings: Settings, sites: list[Site], period: str | None = None,
             time.sleep(0.2)
 
     register(settings.stac_api_url, stac_items, {k: v.description for k, v in INDICES.items()})
+    if stac_items:
+        try:                       # a read index only: `envwatch alerts-index` rebuilds it
+            alerts_dataset.build_month(storage, period)
+        except Exception:
+            log.exception("alerts partition not written", extra={"period": period})
     status = db.finish_run(run_id, n_ok, n_failed)
     secs = round(time.perf_counter() - t0, 1)
     summary = {"run_id": run_id, "status": status, "ok": n_ok, "failed": n_failed, "seconds": secs,

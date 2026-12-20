@@ -2,6 +2,7 @@
 pickles cleanly into worker processes."""
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass, field, fields
 from pathlib import Path
 from typing import Any
@@ -57,6 +58,24 @@ class ChangeRule:
 
 
 @dataclass
+class AlertType:
+    """One NEMA trigger: which patches it judges, by what number, and the value at which each severity starts."""
+    site_types: list[str]
+    indices: list[str]
+    severity: dict[str, float]                 # low, medium, high, critical
+    measure: str = "area_ha"                   # area_ha | site_percent | decline_percent
+    directions: list[str] = field(default_factory=lambda: ["loss"])
+    periods: int = 1                           # 2: only where last month already showed it
+    min_area_ha: float | None = None           # smallest patch for the percentage measures
+
+    def __post_init__(self):
+        if self.measure not in ("area_ha", "site_percent", "decline_percent"):
+            raise ValueError(f"Unknown measure: {self.measure}")
+        if set(self.severity) != {"low", "medium", "high", "critical"}:
+            raise ValueError("severity needs low, medium, high and critical")
+
+
+@dataclass
 class SiteType:
     indices: list[str]            # written as COGs every month
     change_indices: list[str]     # compared against baselines
@@ -80,6 +99,7 @@ class Site:
     aoi: str                       # path to GeoJSON / GeoParquet (EPSG:4326)
     tiles: list[str]               # MGRS codes, e.g. ["36NYF"]
     seasons: dict[str, list[int]] | None = None   # optional per-site override
+    ref: int | None = None         # numeric id of the site in an external register (published as envwatch:site_ref)
 
 
 @dataclass
@@ -92,9 +112,11 @@ class Settings:
     baseline: BaselineCfg = field(default_factory=BaselineCfg)
     site_types: dict[str, SiteType] = field(default_factory=dict)
     change_rules: dict[str, ChangeRule] = field(default_factory=dict)
+    alert_types: dict[str, AlertType] = field(default_factory=dict)
     seasons: dict[str, list[int]] = field(
         default_factory=lambda: {"dry": [1, 2, 6, 7, 8, 9], "wet": [3, 4, 5, 10, 11, 12]}
     )
+    sites_source: str | None = None      # GeoParquet site register (s3://bucket/key); unset: read sites.yaml
     stac_api_url: str | None = None      # local stac-fastapi (transactions) to register outputs
     healthcheck_url: str | None = None   # dead-man's switch ping (e.g. healthchecks.io)
     alert_webhook: str | None = None     # Slack/Teams-style webhook for change alerts
@@ -104,13 +126,33 @@ class Settings:
     def load(cls, path: str | Path) -> "Settings":
         raw: dict[str, Any] = yaml.safe_load(Path(path).read_text()) or {}
         s = cls(**{k: v for k, v in raw.items()
-                   if k not in {"storage", "run", "baseline", "site_types", "change_rules"}})
+                   if k not in {"storage", "run", "baseline", "site_types", "change_rules", "alert_types"}})
         s.storage = _build(StorageCfg, raw.get("storage"))
         s.run = _build(RunCfg, raw.get("run"))
         s.baseline = _build(BaselineCfg, raw.get("baseline"))
         s.site_types = {k: _build(SiteType, v) for k, v in (raw.get("site_types") or {}).items()}
+        s.alert_types = {k: _build(AlertType, v) for k, v in (raw.get("alert_types") or {}).items()}
         s.change_rules = {k: _build(ChangeRule, v) for k, v in (raw.get("change_rules") or {}).items()}
+        s.apply_env()
         return s
+
+    def apply_env(self) -> None:
+        """Deployment addresses and secrets come from the environment, so one settings.yaml serves
+        the laptop, the containers and production. Unset or empty variables change nothing."""
+        for var, target, attr in (
+            ("ENVWATCH_DB_URL", self, "db_url"),
+            ("ENVWATCH_WORK_DIR", self, "work_dir"),
+            ("ENVWATCH_PROVIDER", self, "provider"),
+            ("ENVWATCH_SITES_SOURCE", self, "sites_source"),
+            ("ENVWATCH_STAC_API_URL", self, "stac_api_url"),
+            ("ENVWATCH_ALERT_WEBHOOK", self, "alert_webhook"),
+            ("ENVWATCH_HEALTHCHECK_URL", self, "healthcheck_url"),
+            ("ENVWATCH_STORAGE_BACKEND", self.storage, "backend"),
+            ("ENVWATCH_S3_ENDPOINT", self.storage, "endpoint_url"),
+            ("ENVWATCH_S3_BUCKET", self.storage, "bucket"),
+        ):
+            if os.environ.get(var):
+                setattr(target, attr, os.environ[var])
 
     def season_for(self, site: Site, month: int) -> str:
         cal = site.seasons or self.seasons

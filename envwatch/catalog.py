@@ -2,6 +2,7 @@
 site, index and date (static JSON in the bucket + optional local STAC API)."""
 from __future__ import annotations
 
+import calendar
 import json
 import logging
 import urllib.error
@@ -17,7 +18,7 @@ def collection_id(index_name: str) -> str:
 
 def monthly_item(site, index_name: str, period: str, season: str, bbox_4326, geom_4326,
                  scene_dt: datetime | None, assets: dict[str, dict], stats: dict, epsg: int,
-                 shape: tuple[int, int], transform) -> dict:
+                 shape: tuple[int, int], transform, run_id: str | None = None) -> dict:
     y, m = map(int, period.split("-"))
     dt = (scene_dt or datetime(y, m, 15)).strftime("%Y-%m-%dT%H:%M:%SZ")
     return {
@@ -29,6 +30,8 @@ def monthly_item(site, index_name: str, period: str, season: str, bbox_4326, geo
         "properties": {
             "datetime": dt,
             "start_datetime": f"{y:04d}-{m:02d}-01T00:00:00Z",
+            "end_datetime": f"{y:04d}-{m:02d}-{calendar.monthrange(y, m)[1]:02d}T23:59:59Z",
+            "envwatch:run_id": run_id, "envwatch:site_ref": site.ref,
             "envwatch:site_id": site.id, "envwatch:site_name": site.name,
             "envwatch:site_type": site.type, "envwatch:index": index_name,
             "envwatch:period": period, "envwatch:season": season,
@@ -60,24 +63,29 @@ def _post(url: str, payload: dict) -> int:
         return e.code
 
 
-def register(stac_api_url: str | None, items: list[dict], descriptions: dict[str, str]) -> None:
+def register(stac_api_url: str | None, items: list[dict], descriptions: dict[str, str]) -> int:
     """Push items to a stac-fastapi (pgstac) instance with transactions enabled.
-    409 (already exists) -> PUT to update."""
+    409 (already exists) -> PUT to update. Returns the number of items that could not be registered;
+    they stay in the bucket, so `envwatch reindex` can register them later."""
     if not stac_api_url or not items:
-        return
+        return 0
     base = stac_api_url.rstrip("/")
-    for cid in {i["collection"] for i in items}:
-        idx = cid.split("-")[1].upper()
-        _post(f"{base}/collections", collection(idx, descriptions.get(idx, "")))
-    for it in items:
-        code = _post(f"{base}/collections/{it['collection']}/items", it)
-        if code == 409:
-            req = urllib.request.Request(f"{base}/collections/{it['collection']}/items/{it['id']}",
-                                         data=json.dumps(it).encode(), method="PUT",
-                                         headers={"Content-Type": "application/json"})
-            try:
-                urllib.request.urlopen(req, timeout=20)
-            except Exception as e:
-                log.warning("stac update failed", extra={"item": it["id"], "err": str(e)})
-        elif code >= 300:
-            log.warning("stac insert failed", extra={"item": it["id"], "status": code})
+    failed = 0
+    try:
+        for cid in {i["collection"] for i in items}:
+            idx = cid.split("-")[1].upper()
+            _post(f"{base}/collections", collection(idx, descriptions.get(idx, "")))
+        for it in items:
+            code = _post(f"{base}/collections/{it['collection']}/items", it)
+            if code == 409:
+                req = urllib.request.Request(f"{base}/collections/{it['collection']}/items/{it['id']}",
+                                             data=json.dumps(it).encode(), method="PUT",
+                                             headers={"Content-Type": "application/json"})
+                code = urllib.request.urlopen(req, timeout=20).status
+            if code >= 300:
+                failed += 1
+                log.warning("stac insert failed", extra={"item": it["id"], "status": code})
+    except OSError as e:          # API down or unreachable: never fail a finished run over the catalogue
+        log.warning("stac api unreachable", extra={"url": base, "err": str(e)})
+        return len(items)
+    return failed

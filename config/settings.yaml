@@ -32,7 +32,7 @@ run:
   valid_scl: [4, 5, 6, 11]      # vegetation, bare, water, snow
 
 baseline:
-  years: [2021, 2022, 2023, 2024, 2025]
+  years: [2020]                # one reference year: change is measured against 2020
   max_scene_cloud: 40
   max_dates_per_year: 8
   block_size: 1024
@@ -54,11 +54,43 @@ change_rules:
   NBR:   {abs_threshold: 0.15, z_threshold: 2.0, min_std: 0.03, mmu_pixels: 50}
   MNDWI: {abs_threshold: 0.20, z_threshold: 2.0, min_std: 0.03, mmu_pixels: 30}
 
-# Kenya default: long rains MAM, short rains OND. Override per site in sites.yaml.
-seasons:
-  dry: [1, 2, 6, 7, 8, 9]
-  wet: [3, 4, 5, 10, 11, 12]
+# NEMA's change detection triggers. A patch becomes an alert when it reaches `low`; severity is the highest
+# level it reaches (values are "at least"). Every patch stays in the patch files, so after changing these run
+# `envwatch recalibrate` to apply them to existing results. Gains are not alerts except for water bodies.
+alert_types:
+  forest_loss:                  # hectares
+    site_types: [forest]
+    indices: [EVI, NBR]
+    severity: {low: 2, medium: 5, high: 10, critical: 25}
+  wetland_conversion:           # hectares; any new change from 0.1 ha
+    site_types: [wetland]
+    indices: [MNDWI, NDVI]
+    severity: {low: 0.1, medium: 1, high: 5, critical: 10}
+  water_body_change:            # % of the water body's area, two months running
+    site_types: [waterbody]
+    indices: [MNDWI]
+    measure: site_percent
+    directions: [loss, gain]
+    periods: 2
+    severity: {low: 5, medium: 10, high: 20, critical: 30}
+  built_up_expansion:           # hectares. envwatch has no built-up detection yet, so no site type uses it
+    site_types: []
+    indices: []
+    severity: {low: 0.1, medium: 0.5, high: 1, critical: 2}
+  vegetation_decline:           # % NDVI loss against the baseline, two months running
+    site_types: [forest]        # takes effect once NDVI is in the site type's change_indices (needs its baselines)
+    indices: [NDVI]
+    measure: decline_percent
+    periods: 2
+    min_area_ha: 0.5
+    severity: {low: 20, medium: 30, high: 40, critical: 50}
 
+# Uganda (bimodal rains, March-May and September-November). Override per site in sites.yaml.
+seasons:
+  dry: [12, 1, 2, 6, 7, 8]
+  wet: [3, 4, 5, 9, 10, 11]
+
+sites_source: null              # e.g. s3://envwatch/sites/demo-forests.parquet; unset: config/sites.yaml
 stac_api_url: null              # e.g. http://localhost:8081 (stac-fastapi-pgstac, transactions on)
 healthcheck_url: null           # e.g. https://hc-ping.com/<uuid>
 alert_webhook: null             # Slack/Teams incoming webhook

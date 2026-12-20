@@ -5,16 +5,19 @@ from __future__ import annotations
 
 import calendar
 import gc
+import io
 import logging
 import time
 from datetime import datetime
 from pathlib import Path
 
+import geopandas as gpd
 import numpy as np
 import pystac
 import rasterio
 from rasterio.windows import Window
 
+from .alert_types import classify_patches, detection_pixels, previous_period, revision, rules_for
 from .catalog import monthly_item
 from .change import LOSS, classify, extract_patches
 from .config import Settings, Site
@@ -174,14 +177,26 @@ def process_site(settings: Settings, site: Site, period: str, items_by_tile_raw:
             for i in baselines:
                 with rasterio.open(cogs[(i, "class")]) as c, rasterio.open(cogs[(i, "delta")]) as d:
                     cls_full, delta_full = c.read(1), d.read(1)
-                    gdf = extract_patches(cls_full, delta_full, c.transform, c.crs,
-                                          settings.rule(i).mmu_pixels, px_ha)
-                del cls_full, delta_full
+                    index_full = None
+                    if any(r.measure == "decline_percent" for _, r in rules_for(settings.alert_types, site.type, i)):
+                        with rasterio.open(cogs[(i, "index")]) as v:
+                            index_full = v.read(1)
+                    mmu = detection_pixels(settings.alert_types, site.type, i, settings.rule(i).mmu_pixels, px_ha)
+                    gdf = extract_patches(cls_full, delta_full, c.transform, c.crs, mmu, px_ha, index_full)
+                del cls_full, delta_full, index_full
+                # NEMA triggers; types that need two months look at last month's patches
+                before_key = monthly_keys(site.id, i, previous_period(period))["patches"]
+                before = None
+                if storage.exists(before_key):
+                    before = gpd.read_parquet(io.BytesIO(storage.get_bytes(before_key)))
+                aoi_ha = stats[i].result(px_ha)["aoi_area_ha"]
+                gdf = classify_patches(gdf, settings.alert_types, site.type, i, aoi_ha, before, aoi_ha)
                 ppath = tmp / f"{i}_patches.parquet"
                 gdf.to_parquet(ppath)
                 loss = gdf[gdf.direction == "loss"] if len(gdf) else gdf
                 patch_info[i] = {"path": ppath, "n_loss_patches": int(len(loss)),
-                                 "largest_loss_patch_ha": float(loss.area_ha.max()) if len(loss) else 0.0}
+                                 "largest_loss_patch_ha": float(loss.area_ha.max()) if len(loss) else 0.0,
+                                 "n_alerts": int(gdf.alert_type.notna().sum())}
                 del gdf
                 gc.collect()
 
@@ -212,8 +227,11 @@ def process_site(settings: Settings, site: Site, period: str, items_by_tile_raw:
                              "scene_dates": sorted({it.datetime.strftime("%Y-%m-%d") for it in sel.items}),
                              "scene_ids": [it.id for it in sel.items], "cog_href": out["index"],
                              "run_id": run_id, **s})
-                items.append(monthly_item(site, i, period, season, bbox, geom, primary_dt, assets, s,
-                                          gbox.crs.epsg, tuple(gbox.shape), gbox.affine))
+                item = monthly_item(site, i, period, season, bbox, geom, primary_dt, assets, s,
+                                    gbox.crs.epsg, tuple(gbox.shape), gbox.affine, run_id)
+                if i in baselines:
+                    item["properties"]["envwatch:alerts_rev"] = revision(settings.alert_types)
+                items.append(item)
 
         result.update(status="ok" if baselines or not stype.change_indices else "no_baseline",
                       outputs=outputs, stats_rows=rows, stac_items=items)

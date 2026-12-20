@@ -29,8 +29,9 @@ def classify(index: np.ndarray, base_median: np.ndarray, base_std: np.ndarray,
 
 
 def extract_patches(cls: np.ndarray, delta: np.ndarray, transform, crs, mmu_pixels: int,
-                    pixel_area_ha: float):
-    """Connected change regions >= MMU, as a GeoDataFrame in EPSG:4326."""
+                    pixel_area_ha: float, index: np.ndarray | None = None):
+    """Connected change regions >= MMU, as a GeoDataFrame in EPSG:4326. With `index` (this month's values) each
+    patch also records how far it fell relative to the baseline, `decline_pct`."""
     import geopandas as gpd
     from rasterio.features import shapes
     from shapely.geometry import shape
@@ -58,6 +59,12 @@ def extract_patches(cls: np.ndarray, delta: np.ndarray, transform, crs, mmu_pixe
             rows.append({"direction": CLASS_NAMES[code], "patch_id": pid,
                          "pixels": int(sizes[pid]), "area_ha": round(sizes[pid] * pixel_area_ha, 3),
                          "mean_delta": round(means[pid], 4), "min_delta": round(mins[pid], 4)})
+        if index is not None:
+            base = dict(zip(ids.tolist(), ndimage.mean(np.nan_to_num(index - delta), lab, ids).tolist()))
+            for row in rows:
+                pid = row["patch_id"]
+                if row["direction"] == CLASS_NAMES[code]:
+                    row["decline_pct"] = round(-row["mean_delta"] / base[pid] * 100, 2) if base[pid] > 0.05 else None
         del lab
     gdf = gpd.GeoDataFrame(rows, geometry=geoms, crs=crs) if rows else \
         gpd.GeoDataFrame({"direction": [], "patch_id": [], "pixels": [], "area_ha": [],

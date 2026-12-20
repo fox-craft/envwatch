@@ -1,92 +1,135 @@
-# Local "eoAPI-style" stack for envwatch OUTPUTS (not for Sentinel-2 search):
-#   MinIO (S3)  +  PostgreSQL/PostGIS with pgSTAC  +  stac-fastapi-pgstac  +  titiler-pgstac  +  STAC Browser
-# Runs comfortably on a 16 GB MacBook (~1.5 GB RAM total).
-#
-# Pin image tags before production use and check env-var names against each
-# image's README for that tag (they have changed between releases). The
-# developmentseed/eoAPI repo ships a maintained compose file you can copy instead.
-#
-#   docker compose -f deploy/docker-compose.yml up -d
-#   MinIO console  http://localhost:9001   (envwatch / envwatch-secret)
-#   STAC API       http://localhost:8081
-#   Tiler          http://localhost:8082/docs
-#   STAC Browser   http://localhost:8080
+# envwatch as a self-contained stack: pipeline, object storage, STAC catalogue, tile server, browser.
+# Only nginx publishes a port. The platform reaches envwatch through that port alone.
+# Images only, so a server needs just this file and .env (docs/prod-deployment.md):
+#   ./init-env.sh && docker compose --profile job pull && docker compose up -d
+#   docker compose run --rm envwatch run --period 2026-11
+# To build from a checkout instead, add docker-compose.build.yml (see that file).
+name: envwatch
+
+x-pg: &pg
+  PGHOST: database
+  PGPORT: 5432
+  PGUSER: envwatch
+  PGPASSWORD: ${ENVWATCH_DB_PASSWORD:?run ./init-env.sh}
+  PGDATABASE: envwatch
+
 services:
-  minio:
-    image: minio/minio:latest
-    command: server /data --console-address ":9001"
+  rustfs:
+    image: rustfs/rustfs:${RUSTFS_VERSION:-1.0.7}
+    restart: unless-stopped
     environment:
-      MINIO_ROOT_USER: envwatch
-      MINIO_ROOT_PASSWORD: envwatch-secret
-    ports: ["9000:9000", "9001:9001"]
-    volumes: [minio:/data]
+      RUSTFS_ACCESS_KEY: ${S3_ACCESS_KEY:?run ./init-env.sh}
+      RUSTFS_SECRET_KEY: ${S3_SECRET_KEY:?run ./init-env.sh}
+      RUSTFS_CONSOLE_ENABLE: "true"
+    volumes:
+      - rustfs:/data
 
-  minio-init:
-    image: minio/mc:latest
-    depends_on: [minio]
-    entrypoint: >
-      /bin/sh -c "sleep 3; mc alias set local http://minio:9000 envwatch envwatch-secret &&
-      mc mb -p local/envwatch && mc anonymous set download local/envwatch/stac"
-
-  database:
-    image: ghcr.io/stac-utils/pgstac:v0.9.1      # pin to a current release tag; PostGIS + pgSTAC
+  rustfs-init:
+    image: ${REGISTRY:-ghcr.io/fox-craft}/envwatch-rustfs-init:${ENVWATCH_TAG:-latest}
+    restart: "no"
+    depends_on: [rustfs]
     environment:
+      RUSTFS_ACCESS_KEY: ${S3_ACCESS_KEY}
+      RUSTFS_SECRET_KEY: ${S3_SECRET_KEY}
+      READ_ACCESS_KEY: ${S3_READ_ACCESS_KEY:?run ./init-env.sh}
+      READ_SECRET_KEY: ${S3_READ_SECRET_KEY:?run ./init-env.sh}
+      BUCKET: ${S3_BUCKET:-envwatch}
+
+  database:            # PostGIS + pgSTAC; envwatch's run and statistics tables live in its public schema
+    image: ghcr.io/stac-utils/pgstac:${PGSTAC_VERSION:-v0.9.11}
+    restart: unless-stopped
+    environment:       # no PGHOST here: the image's init scripts connect over the local socket
       POSTGRES_USER: envwatch
-      POSTGRES_PASSWORD: envwatch
+      POSTGRES_PASSWORD: ${ENVWATCH_DB_PASSWORD}
       POSTGRES_DB: envwatch
       PGUSER: envwatch
-      PGPASSWORD: envwatch
+      PGPASSWORD: ${ENVWATCH_DB_PASSWORD}
       PGDATABASE: envwatch
-    ports: ["5432:5432"]
-    volumes: [pgdata:/var/lib/postgresql/data]
     command: postgres -N 200
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:       # TCP: the server only listens there once the init scripts have finished
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U envwatch -d envwatch"]
+      interval: 5s
+      timeout: 5s
+      retries: 40
 
-  stac:
-    image: ghcr.io/stac-utils/stac-fastapi-pgstac:latest   # pin
-    depends_on: [database]
+  stac:                # transactions are on for the pipeline; nginx only lets reads through
+    image: ghcr.io/stac-utils/stac-fastapi-pgstac:${STAC_API_VERSION:-7.4.3}
+    restart: unless-stopped
     environment:
+      <<: *pg
       APP_HOST: 0.0.0.0
-      APP_PORT: 8081
-      # older tags use POSTGRES_*; newer use PG*. Both set here.
-      POSTGRES_USER: envwatch
-      POSTGRES_PASS: envwatch
-      POSTGRES_DBNAME: envwatch
-      POSTGRES_HOST_READER: database
-      POSTGRES_HOST_WRITER: database
-      POSTGRES_PORT: 5432
-      PGUSER: envwatch
-      PGPASSWORD: envwatch
-      PGDATABASE: envwatch
-      PGHOST: database
-      PGPORT: 5432
-      ENABLE_TRANSACTIONS_EXTENSIONS: "TRUE"    # lets envwatch POST items
-    ports: ["8081:8081"]
+      APP_PORT: 8080
+      ROOT_PATH: /stac
+      ENABLE_TRANSACTIONS_EXTENSIONS: "TRUE"
+      FORWARDED_ALLOW_IPS: "*"
+    depends_on:
+      database: { condition: service_healthy }
 
   tiler:
-    image: ghcr.io/stac-utils/titiler-pgstac:latest        # pin
-    depends_on: [database, minio]
+    image: ghcr.io/stac-utils/titiler-pgstac:${TILER_VERSION:-3.2.2}
+    restart: unless-stopped
     environment:
-      PGUSER: envwatch
-      PGPASSWORD: envwatch
-      PGDATABASE: envwatch
-      PGHOST: database
-      PGPORT: 5432
-      # read s3:// hrefs from MinIO
-      AWS_ACCESS_KEY_ID: envwatch
-      AWS_SECRET_ACCESS_KEY: envwatch-secret
-      AWS_S3_ENDPOINT: minio:9000
+      <<: *pg
+      HOST: 0.0.0.0
+      PORT: 8080
+      TITILER_PGSTAC_API_ROOT_PATH: /tiler
+      FORWARDED_ALLOW_IPS: "*"
+      AWS_ACCESS_KEY_ID: ${S3_READ_ACCESS_KEY}
+      AWS_SECRET_ACCESS_KEY: ${S3_READ_SECRET_KEY}
+      AWS_REGION: us-east-1
+      AWS_S3_ENDPOINT: rustfs:9000
       AWS_HTTPS: "NO"
       AWS_VIRTUAL_HOSTING: "FALSE"
       GDAL_DISABLE_READDIR_ON_OPEN: EMPTY_DIR
-      CPL_VSIL_CURL_ALLOWED_EXTENSIONS: .tif
-    ports: ["8082:8000"]
+    depends_on:
+      database: { condition: service_healthy }
 
   browser:
-    image: ghcr.io/radiantearth/stac-browser:latest
+    image: ghcr.io/radiantearth/stac-browser:${STAC_BROWSER_VERSION:-5.2.2}
+    platform: linux/amd64   # no arm64 build upstream; emulated on Apple Silicon
+    restart: unless-stopped
     environment:
-      SB_catalogUrl: http://localhost:8081
-    ports: ["8080:8080"]
+      SB_catalogUrl: /stac/
+      SB_pathPrefix: /browser/
+
+  nginx:
+    image: ${REGISTRY:-ghcr.io/fox-craft}/envwatch-nginx:${ENVWATCH_TAG:-latest}
+    restart: unless-stopped
+    ports:
+      - "${ENVWATCH_BIND:-127.0.0.1}:${ENVWATCH_HTTP_PORT:-8081}:80"
+    depends_on: [stac, tiler, browser, rustfs]
+
+  # The pipeline itself: not a long-running service. `docker compose run --rm envwatch <command>`
+  envwatch:
+    image: ${REGISTRY:-ghcr.io/fox-craft}/envwatch:${ENVWATCH_TAG:-latest}
+    profiles: [job]
+    mem_limit: ${ENVWATCH_MEM_LIMIT:-8g}
+    environment:
+      # empty: the settings built into the image; see "Change the settings" in docs/prod-deployment.md
+      ENVWATCH_CONFIG: ${ENVWATCH_CONFIG:-}
+      ENVWATCH_DB_URL: postgresql+psycopg://envwatch:${ENVWATCH_DB_PASSWORD}@database:5432/envwatch
+      ENVWATCH_STORAGE_BACKEND: s3
+      ENVWATCH_S3_ENDPOINT: http://rustfs:9000
+      ENVWATCH_S3_BUCKET: ${S3_BUCKET:-envwatch}
+      ENVWATCH_STAC_API_URL: http://stac:8080
+      ENVWATCH_PROVIDER: ${ENVWATCH_PROVIDER:-}
+      ENVWATCH_SITES_SOURCE: ${ENVWATCH_SITES_SOURCE:-s3://${S3_BUCKET:-envwatch}/sites/demo-forests.parquet}
+      ENVWATCH_ALERT_WEBHOOK: ${ENVWATCH_ALERT_WEBHOOK:-}
+      ENVWATCH_HEALTHCHECK_URL: ${ENVWATCH_HEALTHCHECK_URL:-}
+      AWS_ACCESS_KEY_ID: ${S3_ACCESS_KEY}
+      AWS_SECRET_ACCESS_KEY: ${S3_SECRET_KEY}
+    volumes:
+      - work:/app/work
+      - custom-config:/app/custom
+    depends_on:
+      database: { condition: service_healthy }
+      stac: { condition: service_started }
+      rustfs-init: { condition: service_completed_successfully }
 
 volumes:
-  minio: {}
-  pgdata: {}
+  rustfs:
+  pgdata:
+  work:
+  custom-config:
